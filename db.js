@@ -3,7 +3,7 @@ const Database = require('better-sqlite3');
 const path = require('path');
 const fs = require('fs');
 
-const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data', 'mella.db');
+const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data', 'galla.db');
 // Ensure directory exists
 const dir = path.dirname(DB_PATH);
 if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -123,21 +123,21 @@ try {
   }
 } catch (e) { console.error('[db] device_votes migration error:', e); }
 
-// ---- Seed data (Creatives Award 2026 — Influencers of the Year) ----
-const SEED_VERSION = 'v1-2026-creatives-award';
+// ---- Seed data (Galla Awards Worldwide 2026 — Best Religion of the Year) ----
+const SEED_VERSION = 'v4-2026-galla-awards-worldwide-religion';
+
+// Internal category id is kept stable so old links / data stay compatible.
+const CANONICAL_CATEGORY_ID = 'influencers-of-the-year';
+const CANONICAL_CATEGORY_TITLE = 'Best Religion in the World';
+// Previous-edition nominees that already have payments are parked here (hidden from the public site).
+const LEGACY_CATEGORY_ID = 'legacy-archive';
 
 const seedCategories = [
-  { id: 'influencers-of-the-year', title: 'Influencers of the Year', nominees: [
-    ['Saint_millan', ''],
-    ['who.ismishy', ''],
-    ['I.t.s.f.a.b.i.a.n_', ''],
-    ['Mr_mombasa', ''],
-    ['Lavoofoxy', ''],
-    ['anyango__', ''],
-    ['darius.mboya', ''],
-    ['O.yugi._', ''],
-    ['___j__zilster___', ''],
-    ['I_am_kamasho', ''],
+  { id: CANONICAL_CATEGORY_ID, title: CANONICAL_CATEGORY_TITLE, nominees: [
+    ["Christianity", "Faith in Jesus Christ"],
+    ["Islam", "Submission to the One God"],
+    ["Hinduism", "Sanatana Dharma — the eternal way"],
+    ["Buddhism", "The path of the Buddha"]
   ]},
 ];
 
@@ -184,47 +184,58 @@ const currentSeed = seedRow ? seedRow.value : null;
 if (catCount === 0) {
   seedAll();
   db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('seed_version', SEED_VERSION);
-  console.log('[db] Seeded Creatives Award 2026 categories and nominees.');
+    console.log('[db] Seeded Galla Awards Worldwide 2026 categories and nominees.');
 } else if (currentSeed !== SEED_VERSION) {
-  // Existing DB from an older seed — replace category/nominee catalogue but keep votes/transactions history intact.
+  // Existing DB from an older seed — replace the public catalogue but keep every payment / vote
+  // record intact. Old nominees are first moved into a hidden archive category (so the
+  // transactions → nominees foreign key is never violated), then the ones with no payments are dropped.
   const wipe = db.transaction(() => {
-    db.prepare('DELETE FROM nominees').run();
-    db.prepare('DELETE FROM categories').run();
+    db.prepare('INSERT OR IGNORE INTO categories (id, title, ordinal) VALUES (?, ?, ?)')
+      .run(LEGACY_CATEGORY_ID, 'Archive — previous edition', 99);
+    db.prepare('UPDATE nominees SET category_id = ? WHERE category_id != ?').run(LEGACY_CATEGORY_ID, LEGACY_CATEGORY_ID);
+    db.prepare('DELETE FROM categories WHERE id != ?').run(LEGACY_CATEGORY_ID);
   });
   wipe();
   seedAll();
+  // Drop archived nominees that carry no history at all (no payments, no votes, no floor).
+  db.transaction(() => {
+    const dead = `SELECT n.id FROM nominees n
+      WHERE n.category_id = ? AND n.base_votes = 0 AND n.paid_votes = 0
+        AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.nominee_id = n.id)
+        AND COALESCE((SELECT vb.base FROM vote_baseline vb WHERE vb.nominee_id = n.id), 0) = 0`;
+    db.prepare(`DELETE FROM device_votes WHERE nominee_id IN (${dead})`).run(LEGACY_CATEGORY_ID);
+    db.prepare(`DELETE FROM vote_baseline WHERE nominee_id IN (${dead})`).run(LEGACY_CATEGORY_ID);
+    db.prepare(`DELETE FROM nominees WHERE id IN (${dead})`).run(LEGACY_CATEGORY_ID);
+  })();
   db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('seed_version', SEED_VERSION);
   console.log('[db] Re-seeded categories/nominees to ' + SEED_VERSION);
 }
 
 // ============================================================
-//  Catalogue healer — guarantees the Influencers of the Year
-//  category ALWAYS contains exactly the 10 official nominees,
+//  Catalogue healer — guarantees the Best Religion in the World
+//  category ALWAYS contains exactly the 4 official nominees,
 //  with stable deterministic ids, exact spelling, and every
 //  historical vote / transaction / floor carried over.
 //  Runs on every boot and after every Neon restore/reconcile,
-//  so stale backups can never resurrect old/duplicate rows
-//  (this was the root cause of names disappearing/reappearing).
+//  so stale backups can never resurrect old/duplicate rows.
 // ============================================================
-const CANONICAL_CATEGORY_ID = 'influencers-of-the-year';
 const CANONICAL_ROSTER = [
-  { name: 'Saint_millan',       aliases: [] },
-  { name: 'who.ismishy',        aliases: [] },
-  { name: 'I.t.s.f.a.b.i.a.n_', aliases: [] },
-  { name: 'Mr_mombasa',         aliases: [] },
-  { name: 'Lavoofoxy',          aliases: ['Lavoofoxy.'] },
-  { name: 'anyango__',          aliases: [] },
-  { name: 'darius.mboya',       aliases: [] },
-  { name: 'O.yugi._',           aliases: [] },
-  { name: '___j__zilster___',   aliases: ['j__zilster', '_j__zilster_', '__j__zilster__'] },
-  { name: 'I_am_kamasho',       aliases: [] },
+  { name: "Christianity", detail: "Faith in Jesus Christ", aliases: [] },
+  { name: "Islam", detail: "Submission to the One God", aliases: ["Islamic"] },
+  { name: "Hinduism", detail: "Sanatana Dharma — the eternal way", aliases: ["Hindusim"] },
+  { name: "Buddhism", detail: "The path of the Buddha", aliases: ["Budhism"] },
 ];
 
 function canonicaliseCatalogue() {
   try {
-    const cat = db.prepare('SELECT id FROM categories WHERE id = ?').get(CANONICAL_CATEGORY_ID);
+    const cat = db.prepare('SELECT id, title FROM categories WHERE id = ?').get(CANONICAL_CATEGORY_ID);
     if (!cat) return false;
     let changed = false;
+    // A stale Neon backup may carry the old title — always enforce the current one.
+    if (cat.title !== CANONICAL_CATEGORY_TITLE) {
+      db.prepare('UPDATE categories SET title = ? WHERE id = ?').run(CANONICAL_CATEGORY_TITLE, CANONICAL_CATEGORY_ID);
+      changed = true;
+    }
     const upsertFloor = db.prepare(`
       INSERT INTO vote_baseline (nominee_id, base, updated_at) VALUES (?, ?, ?)
       ON CONFLICT(nominee_id) DO UPDATE SET
@@ -249,7 +260,7 @@ function canonicaliseCatalogue() {
         const canonRow = rows.find(r => r.id === canonId);
         if (!canonRow) {
           db.prepare('INSERT INTO nominees (id, category_id, name, detail, base_votes, paid_votes, ordinal) VALUES (?, ?, ?, ?, ?, ?, ?)')
-            .run(canonId, CANONICAL_CATEGORY_ID, entry.name, detail, base, paid, idx + 1);
+            .run(canonId, CANONICAL_CATEGORY_ID, entry.name, detail || entry.detail || '', base, paid, idx + 1);
           changed = true;
         } else if (canonRow.name !== entry.name || (canonRow.base_votes || 0) !== base || (canonRow.paid_votes || 0) !== paid || canonRow.ordinal !== idx + 1) {
           db.prepare("UPDATE nominees SET name = ?, detail = COALESCE(NULLIF(detail, ''), ?), base_votes = ?, paid_votes = ?, ordinal = ? WHERE id = ?")
@@ -271,9 +282,10 @@ function canonicaliseCatalogue() {
         });
       });
 
-      // Remove any row in this category that is NOT one of the official 10
+      // Remove any row in this category that is NOT one of the official 4
       // (stale rows re-inserted by old Neon backups). Rows that still have
-      // payment transactions attached are kept so history is never lost.
+      // payment transactions attached are moved to the hidden archive category
+      // so history is never lost but they never show on the public site.
       const canonIds = CANONICAL_ROSTER.map(e => deterministicNomineeId(CANONICAL_CATEGORY_ID, e.name));
       const placeholders = canonIds.map(() => '?').join(',');
       const strays = db.prepare(`SELECT id FROM nominees WHERE category_id = ? AND id NOT IN (${placeholders})`).all(CANONICAL_CATEGORY_ID, ...canonIds);
@@ -284,6 +296,11 @@ function canonicaliseCatalogue() {
           db.prepare('DELETE FROM vote_baseline WHERE nominee_id = ?').run(r.id);
           db.prepare('DELETE FROM nominees WHERE id = ?').run(r.id);
           changed = true;
+        } else {
+          db.prepare('INSERT OR IGNORE INTO categories (id, title, ordinal) VALUES (?, ?, ?)')
+            .run(LEGACY_CATEGORY_ID, 'Archive — previous edition', 99);
+          db.prepare('UPDATE nominees SET category_id = ? WHERE id = ?').run(LEGACY_CATEGORY_ID, r.id);
+          changed = true;
         }
       });
 
@@ -291,7 +308,7 @@ function canonicaliseCatalogue() {
       db.prepare('DELETE FROM vote_baseline WHERE nominee_id NOT IN (SELECT id FROM nominees)').run();
     });
     tx();
-    if (changed) console.log('[db] Catalogue canonicalised — exact 10-nominee roster enforced.');
+    if (changed) console.log('[db] Catalogue canonicalised — exact 4-nominee roster enforced.');
     return changed;
   } catch (e) {
     console.error('[db] canonicaliseCatalogue error:', e.message);

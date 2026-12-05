@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: creatives-award-backend
+    name: galla-awards-backend
     env: node
     plan: free
     buildCommand: |
@@ -22,7 +22,7 @@ services:
       - key: COUNTDOWN_DAYS
         value: "20"
       - key: DATABASE_URL
-        value: "postgresql://neondb_owner:npg_EsauoTBi83wf@ep-lively-haze-a5kq3v6c-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+        value: "postgresql://neondb_owner:npg_2GiJOgMV6Txh@ep-jolly-math-b5u82n4r-pooler.c-7.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require
       - key: MPESA_MODE
         value: sandbox
       - key: KCB_ENV
@@ -40,7 +40,7 @@ services:
       - key: KCB_CONSUMER_SECRET
         value: ""
       - key: KCB_CALLBACK_URL
-        value: https://influancersbackend.onrender.com/callback
+        value: https://modelsawardbackend.onrender.com/callback
       - key: KCB_SHORTCODE
         value: ""
       - key: KCB_TILL
@@ -48,8 +48,8 @@ services:
       - key: CORS_ORIGINS
         value: "*"
       - key: DB_PATH
-        value: /var/data/mella.db
+        value: /var/data/galla.db
     disk:
-      name: mella-data
+      name: galla-data
       mountPath: /var/data
       sizeGB: 1

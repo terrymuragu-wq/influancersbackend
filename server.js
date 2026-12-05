@@ -1,4 +1,4 @@
-// server.js — Creatives Award 2026 API
+// server.js — Galla Awards Worldwide 2026 API
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
@@ -9,9 +9,14 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const path = require('path');
 const { v4: uuid } = require('uuid');
+const crypto = require('crypto');
 
 const db = require('./db');
-const { stkPush, simulateConfirm, queryStkStatus, MODE: MPESA_MODE } = require('./mpesa');
+const { stkPush, simulateConfirm, queryStkStatus, MODE: MPESA_MODE, cardCheckout, queryCardStatus, isCardRef } = require('./mpesa');
+
+// Previous-edition nominees that already have payments are parked in this hidden
+// category so history/records are never lost, but they never appear on the public site.
+const LEGACY_CATEGORY_ID = 'legacy-archive';
 
 // Neon mirror backup hook — no-op when DATABASE_URL is unset.
 const neonBackup = require('./neon').backupNow;
@@ -27,7 +32,7 @@ const VOTE_PRICE = parseInt(process.env.VOTE_PRICE || '20', 10);
 app.set('trust proxy', 1);
 app.use(helmet({ contentSecurityPolicy: false, crossOriginResourcePolicy: false }));
 app.use(morgan('tiny'));
-app.use(express.json({ limit: '200kb' }));
+app.use(express.json({ limit: '200kb', verify: (req, res, buf) => { req.rawBody = buf; } }));
 
 const corsOrigins = (process.env.CORS_ORIGINS || '*').split(',').map(s => s.trim());
 app.use(cors({
@@ -73,7 +78,7 @@ function isValidKenyanPhone(p) {
 
 // ---- Health ----
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, ts: Date.now(), service: 'creatives-award-api' });
+  res.json({ ok: true, ts: Date.now(), service: 'galla-awards-worldwide-api' });
 });
 
 // ---- Public: Categories + Nominees + Live Totals ----
@@ -83,15 +88,16 @@ app.get('/api/health', (req, res) => {
 // baseline table via /api/sync/floor, and every subsequent visitor sees them
 // immediately. Numbers never move backwards for any user.
 app.get('/api/categories', (req, res) => {
-  const cats = db.prepare('SELECT id, title, ordinal FROM categories ORDER BY ordinal').all();
+  const cats = db.prepare('SELECT id, title, ordinal FROM categories WHERE id != ? ORDER BY ordinal').all(LEGACY_CATEGORY_ID);
   const noms = db.prepare(`
     SELECT n.id, n.category_id, n.name, n.detail, n.base_votes, n.paid_votes, n.ordinal,
            (n.base_votes + n.paid_votes) AS db_votes,
            COALESCE(vb.base, 0) AS floor_votes
     FROM nominees n
     LEFT JOIN vote_baseline vb ON vb.nominee_id = n.id
+    WHERE n.category_id != ?
     ORDER BY n.category_id, n.ordinal, n.name
-  `).all();
+  `).all(LEGACY_CATEGORY_ID);
 
   const byCat = {};
   let totalVotes = 0;
@@ -236,7 +242,7 @@ app.post('/api/vote/initiate', async (req, res) => {
     const stk = await stkPush({
       phone: p,
       amount: amt,
-      accountRef: 'CRTV' + nominee.id.slice(0, 8).toUpperCase(),
+      accountRef: 'GALA' + nominee.id.slice(0, 8).toUpperCase(),
       description: `Vote for ${nominee.name}`,
     });
 
@@ -305,6 +311,10 @@ app.post('/api/vote/simulate-confirm', (req, res) => {
 // ---- Finalise a successful transaction (used by both callback + polling) ----
 function finaliseSuccess(tx, receipt) {
   const update = db.transaction(() => {
+    // Idempotent: if another path (callback / webhook / poll / sweep) already
+    // counted this payment, never count it twice.
+    const already = db.prepare('SELECT status FROM transactions WHERE id = ?').get(tx.id);
+    if (already && already.status === 'success') return false;
     db.prepare(`UPDATE transactions SET status='success', mpesa_receipt=?, completed_at=? WHERE id=?`)
       .run(receipt, Date.now(), tx.id);
     db.prepare(`UPDATE nominees SET paid_votes = paid_votes + ? WHERE id = ?`)
@@ -328,13 +338,13 @@ function finaliseSuccess(tx, receipt) {
         updated_at = excluded.updated_at
     `).run(tx.nominee_id, newFloor, Date.now());
     // Unlimited voting — no per-device / per-category lock is recorded.
+    return true;
   });
-  update();
-  mirrorToNeon();
+  if (update() !== false) mirrorToNeon();
 }
 
 function finaliseFailure(tx) {
-  db.prepare(`UPDATE transactions SET status='failed', completed_at=? WHERE id=?`).run(Date.now(), tx.id);
+  db.prepare(`UPDATE transactions SET status='failed', completed_at=? WHERE id=? AND status='pending'`).run(Date.now(), tx.id);
 }
 
 // ---- Poll transaction status ----
@@ -344,51 +354,167 @@ app.get('/api/vote/status/:checkoutId', async (req, res) => {
   const tx = db.prepare('SELECT * FROM transactions WHERE checkout_id = ?').get(req.params.checkoutId);
   if (!tx) return res.status(404).json({ error: 'not_found' });
 
-  // If still pending, ask KCB directly.
+  const nomRow = db.prepare('SELECT id, name FROM nominees WHERE id = ?').get(tx.nominee_id);
+  const withNominee = (o) => ({ ...o, nomineeId: tx.nominee_id, nomineeName: nomRow ? nomRow.name : '' });
+  const isCard = isCardRef(tx.checkout_id);
+
+  // If still pending, ask the payment gateway directly.
   if (tx.status === 'pending' && MPESA_MODE !== 'sandbox') {
     try {
-      const q = await queryStkStatus(tx.checkout_id);
-      if (q.resultCode === 0) {
+      const q = isCard ? await queryCardStatus(tx.checkout_id) : await queryStkStatus(tx.checkout_id);
+      const underpaid = isCard && q.resultCode === 0 && Number.isFinite(q.amount) && q.amount < tx.amount * 100;
+      if (q.resultCode === 0 && !underpaid) {
         const receipt = q.receipt || ('MP' + Date.now().toString(36).toUpperCase());
         finaliseSuccess(tx, receipt);
         const fresh = db.prepare('SELECT * FROM transactions WHERE id = ?').get(tx.id);
-        return res.json({
+        return res.json(withNominee({
           status: fresh.status, votes: fresh.votes, amount: fresh.amount,
           receipt: fresh.mpesa_receipt, completed_at: fresh.completed_at,
-        });
-      } else if (q.resultCode !== null && q.resultCode !== 0) {
+        }));
+      } else if (underpaid || (q.resultCode !== null && q.resultCode !== 0)) {
         // Any non-zero result = failed / cancelled / timeout. Do NOT count as a vote.
         finaliseFailure(tx);
         const fresh = db.prepare('SELECT * FROM transactions WHERE id = ?').get(tx.id);
-        return res.json({
+        return res.json(withNominee({
           status: fresh.status, votes: fresh.votes, amount: fresh.amount,
           receipt: null, completed_at: fresh.completed_at,
-          resultCode: q.resultCode, resultDesc: q.resultDesc,
-        });
+          resultCode: q.resultCode, resultDesc: underpaid ? 'amount_mismatch' : q.resultDesc,
+        }));
       }
-      // resultCode null → still pending on KCB side; fall through.
+      // resultCode null → still pending on the gateway side; fall through.
     } catch (e) { /* silent — return pending */ }
 
-    // Safety: auto-fail transactions older than 2 minutes that never got a callback.
-    if (Date.now() - tx.created_at > 2 * 60 * 1000) {
+    // Safety: auto-fail transactions that never completed.
+    // M-Pesa prompts expire in 2 minutes; card checkouts are given 6 hours
+    // (the buyer may still be on the bank page; the sweep/webhook settles them).
+    const maxAge = isCard ? 6 * 60 * 60 * 1000 : 2 * 60 * 1000;
+    if (Date.now() - tx.created_at > maxAge) {
       finaliseFailure(tx);
       const fresh = db.prepare('SELECT * FROM transactions WHERE id = ?').get(tx.id);
-      return res.json({
+      return res.json(withNominee({
         status: fresh.status, votes: fresh.votes, amount: fresh.amount,
         receipt: null, completed_at: fresh.completed_at,
         resultDesc: 'timeout',
-      });
+      }));
     }
   }
 
-  res.json({
+  res.json(withNominee({
     status: tx.status,
     votes: tx.votes,
     amount: tx.amount,
     receipt: tx.mpesa_receipt,
     completed_at: tx.completed_at,
-  });
+  }));
 });
+
+// ---- Voting: initiate a CARD payment (Visa / Mastercard via Paystack hosted checkout) ----
+// Same rules as the M-Pesa flow: KES 20 = 1 vote, min 20, max 1000, multiples of 20.
+app.post('/api/vote/initiate-card', async (req, res) => {
+  const { nomineeId, amount, email, deviceId, returnUrl } = req.body || {};
+  if (!nomineeId || !amount) return res.status(400).json({ error: 'missing_fields' });
+
+  const amt = parseInt(amount, 10);
+  const MAX_AMOUNT = 1000;
+  if (!Number.isFinite(amt) || amt < VOTE_PRICE || amt % VOTE_PRICE !== 0 || amt > MAX_AMOUNT) {
+    return res.status(400).json({ error: 'invalid_amount', hint: `Amount must be a multiple of ${VOTE_PRICE} (min ${VOTE_PRICE}, max ${MAX_AMOUNT})` });
+  }
+  const em = String(email || '').trim();
+  if (em && (em.length > 120 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(em))) {
+    return res.status(400).json({ error: 'invalid_email' });
+  }
+  const nominee = db.prepare('SELECT id, name, category_id FROM nominees WHERE id = ?').get(nomineeId);
+  if (!nominee) return res.status(404).json({ error: 'nominee_not_found' });
+
+  // Where Paystack sends the voter back to: FRONTEND_URL env, else the page they came from.
+  let callbackUrl = '';
+  try {
+    const candidate = process.env.FRONTEND_URL || (typeof returnUrl === 'string' ? returnUrl : '') || req.headers.origin || '';
+    if (candidate) {
+      const u = new URL(candidate);
+      const originOk = corsOrigins.includes('*') || corsOrigins.includes(u.origin) || !!process.env.FRONTEND_URL;
+      if (/^https?:$/.test(u.protocol) && originOk) callbackUrl = u.origin + u.pathname;
+    }
+  } catch { /* ignore — Paystack falls back to its dashboard default */ }
+
+  const votes = Math.floor(amt / VOTE_PRICE);
+  try {
+    const c = await cardCheckout({
+      email: em,
+      amount: amt,
+      accountRef: 'GALA' + nominee.id.slice(0, 8).toUpperCase(),
+      description: `Vote for ${nominee.name}`,
+      callbackUrl,
+    });
+    const txId = uuid();
+    db.prepare(`INSERT INTO transactions
+      (id, checkout_id, user_id, device_id, nominee_id, phone, amount, votes, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`)
+      .run(txId, c.reference, null, deviceId || null, nominee.id, 'CARD', amt, votes, Date.now());
+
+    res.json({
+      ok: true,
+      checkoutId: c.reference,
+      authorizationUrl: c.authorizationUrl || null,
+      votes,
+      amount: amt,
+      simulated: !!c._simulated,
+      mode: MPESA_MODE,
+    });
+  } catch (err) {
+    console.error('Card init error:', err);
+    res.status(500).json({ error: 'card_unavailable' });
+  }
+});
+
+// ---- Settle one pending card transaction by asking Paystack (used by webhook + sweep) ----
+async function settleCardTx(reference) {
+  const tx = db.prepare('SELECT * FROM transactions WHERE checkout_id = ?').get(reference);
+  if (!tx || tx.status !== 'pending') return;
+  const q = await queryCardStatus(reference);
+  if (q.resultCode === 0) {
+    if (Number.isFinite(q.amount) && q.amount < tx.amount * 100) {
+      console.error('[paystack] amount mismatch, not counting', reference, q.amount, tx.amount * 100);
+      return finaliseFailure(tx);
+    }
+    finaliseSuccess(tx, q.receipt || ('PS' + reference));
+  } else if (q.resultCode !== null) {
+    finaliseFailure(tx);
+  }
+}
+
+// ---- Paystack webhook (signature-verified). Counts the vote even if the buyer closes the tab. ----
+app.post('/api/paystack/webhook', async (req, res) => {
+  try {
+    const secret = process.env.PAYSTACK_SECRET_KEY || '';
+    if (!secret || !req.rawBody) return res.sendStatus(200);
+    const sig = String(req.headers['x-paystack-signature'] || '');
+    const expected = crypto.createHmac('sha512', secret).update(req.rawBody).digest('hex');
+    const a = Buffer.from(expected), b = Buffer.from(sig);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.sendStatus(401);
+    const evt = req.body || {};
+    if (evt.event === 'charge.success' && evt.data && isCardRef(evt.data.reference)) {
+      await settleCardTx(evt.data.reference);
+    }
+  } catch (e) { console.error('[paystack:webhook]', e.message); }
+  res.sendStatus(200);
+});
+
+// ---- Background sweep: settle card payments whose buyer never came back ----
+if (MPESA_MODE !== 'sandbox') {
+  const sweep = async () => {
+    try {
+      const rows = db.prepare(`SELECT checkout_id FROM transactions
+        WHERE status='pending' AND checkout_id LIKE 'GALLACARD-%' AND created_at > ?
+        ORDER BY created_at DESC LIMIT 50`).all(Date.now() - 6 * 60 * 60 * 1000);
+      for (const r of rows) await settleCardTx(r.checkout_id);
+      db.prepare(`UPDATE transactions SET status='failed', completed_at=?
+        WHERE status='pending' AND checkout_id LIKE 'GALLACARD-%' AND created_at <= ?`)
+        .run(Date.now(), Date.now() - 6 * 60 * 60 * 1000);
+    } catch (e) { console.error('[paystack:sweep]', e.message); }
+  };
+  setInterval(sweep, 60 * 1000).unref();
+}
 
 // ---- Real M-Pesa callback (kept for production) ----
 // Registered on BOTH /api/mpesa/callback (legacy) and /callback (matches KCB_CALLBACK_URL)
@@ -441,6 +567,7 @@ app.get('/api/admin/stats', requireAdmin, (req, res) => {
   const totalVotes = db.prepare(`
     SELECT COALESCE(SUM(MAX(n.base_votes + n.paid_votes, COALESCE(vb.base, 0))), 0) AS t
     FROM nominees n LEFT JOIN vote_baseline vb ON vb.nominee_id = n.id
+    WHERE n.category_id != 'legacy-archive'
   `).get().t;
   const paidVotes = db.prepare('SELECT COALESCE(SUM(paid_votes),0) AS t FROM nominees').get().t;
   const wallet = db.prepare(`SELECT COALESCE(SUM(amount),0) AS t FROM transactions WHERE status='success'`).get().t;
@@ -608,7 +735,7 @@ app.use((err, req, res, next) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`\n🏆  Creatives Award 2026 API listening on :${PORT}`);
+  console.log(`\n🏆  Galla Awards Worldwide 2026 API listening on :${PORT}`);
   console.log(`   Mode: ${process.env.NODE_ENV || 'development'}`);
   console.log(`   Admin panel: http://localhost:${PORT}/admin\n`);
 });
