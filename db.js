@@ -123,21 +123,24 @@ try {
   }
 } catch (e) { console.error('[db] device_votes migration error:', e); }
 
-// ---- Seed data (Galla Awards Worldwide 2026 — Best Religion of the Year) ----
-const SEED_VERSION = 'v4-2026-galla-awards-worldwide-religion';
+// ---- Seed data (Mella Awards 2026 — Chuka Pastor of the Year) ----
+const SEED_VERSION = 'v5-2026-mella-awards-chuka-pastor';
 
 // Internal category id is kept stable so old links / data stay compatible.
 const CANONICAL_CATEGORY_ID = 'influencers-of-the-year';
-const CANONICAL_CATEGORY_TITLE = 'Best Religion in the World';
+const CANONICAL_CATEGORY_TITLE = 'Chuka Pastor of the Year';
 // Previous-edition nominees that already have payments are parked here (hidden from the public site).
 const LEGACY_CATEGORY_ID = 'legacy-archive';
 
 const seedCategories = [
   { id: CANONICAL_CATEGORY_ID, title: CANONICAL_CATEGORY_TITLE, nominees: [
-    ["Christianity", "Faith in Jesus Christ"],
-    ["Islam", "Submission to the One God"],
-    ["Hinduism", "Sanatana Dharma — the eternal way"],
-    ["Buddhism", "The path of the Buddha"]
+    ["Rev. Susan K. Mugendi", "PCEA · Chuka Ndagani"],
+    ["Rev. Stanly Kiai", "JCM · Chuka"],
+    ["Pst. Paul Mwenda", "MCK · Chuka Town"],
+    ["Bishop Josphat Muriuki", "KECC · Chuka"],
+    ["Rev. Edwin Kinyua", "Deliverance Church · Chuka Ndagani"],
+    ["Rev. Fred Njau", "WHCC · Chuka"],
+    ["Rev. Leonard Kithinji Marete", "PCEA · Chuka Town"]
   ]},
 ];
 
@@ -184,7 +187,7 @@ const currentSeed = seedRow ? seedRow.value : null;
 if (catCount === 0) {
   seedAll();
   db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('seed_version', SEED_VERSION);
-    console.log('[db] Seeded Galla Awards Worldwide 2026 categories and nominees.');
+    console.log('[db] Seeded Mella Awards 2026 categories and nominees.');
 } else if (currentSeed !== SEED_VERSION) {
   // Existing DB from an older seed — replace the public catalogue but keep every payment / vote
   // record intact. Old nominees are first moved into a hidden archive category (so the
@@ -212,7 +215,7 @@ if (catCount === 0) {
 }
 
 // ============================================================
-//  Catalogue healer — guarantees the Best Religion in the World
+//  Catalogue healer — guarantees the Chuka Pastor of the Year
 //  category ALWAYS contains exactly the 4 official nominees,
 //  with stable deterministic ids, exact spelling, and every
 //  historical vote / transaction / floor carried over.
@@ -220,10 +223,13 @@ if (catCount === 0) {
 //  so stale backups can never resurrect old/duplicate rows.
 // ============================================================
 const CANONICAL_ROSTER = [
-  { name: "Christianity", detail: "Faith in Jesus Christ", aliases: [] },
-  { name: "Islam", detail: "Submission to the One God", aliases: ["Islamic"] },
-  { name: "Hinduism", detail: "Sanatana Dharma — the eternal way", aliases: ["Hindusim"] },
-  { name: "Buddhism", detail: "The path of the Buddha", aliases: ["Budhism"] },
+  { name: "Rev. Susan K. Mugendi", detail: "PCEA · Chuka Ndagani", aliases: ["Rev Susan K Mugendi", "Rev. Susan Mugendi"] },
+  { name: "Rev. Stanly Kiai", detail: "JCM · Chuka", aliases: ["Rev Stanly Kiai", "Rev. Stanley Kiai"] },
+  { name: "Pst. Paul Mwenda", detail: "MCK · Chuka Town", aliases: ["Pst Paul Mwenda"] },
+  { name: "Bishop Josphat Muriuki", detail: "KECC · Chuka", aliases: ["Bishop Joseph Muriuki"] },
+  { name: "Rev. Edwin Kinyua", detail: "Deliverance Church · Chuka Ndagani", aliases: ["Rev Edwin Kinyua"] },
+  { name: "Rev. Fred Njau", detail: "WHCC · Chuka", aliases: ["Rev Fred Njau"] },
+  { name: "Rev. Leonard Kithinji Marete", detail: "PCEA · Chuka Town", aliases: ["Rev Leonard Kithinji Marete"] },
 ];
 
 function canonicaliseCatalogue() {
@@ -282,7 +288,7 @@ function canonicaliseCatalogue() {
         });
       });
 
-      // Remove any row in this category that is NOT one of the official 4
+      // Remove any row in this category that is NOT one of the official 7
       // (stale rows re-inserted by old Neon backups). Rows that still have
       // payment transactions attached are moved to the hidden archive category
       // so history is never lost but they never show on the public site.
@@ -308,7 +314,7 @@ function canonicaliseCatalogue() {
       db.prepare('DELETE FROM vote_baseline WHERE nominee_id NOT IN (SELECT id FROM nominees)').run();
     });
     tx();
-    if (changed) console.log('[db] Catalogue canonicalised — exact 4-nominee roster enforced.');
+    if (changed) console.log('[db] Catalogue canonicalised — exact 7-nominee roster enforced.');
     return changed;
   } catch (e) {
     console.error('[db] canonicaliseCatalogue error:', e.message);

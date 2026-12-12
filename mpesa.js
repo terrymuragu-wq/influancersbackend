@@ -104,7 +104,7 @@ async function stkPush({ phone, amount, accountRef, description }) {
       callback_url: PAYSTACK_CALLBACK_URL,
       metadata: {
         account_ref: String(accountRef || 'GALLA').slice(0, 40),
-        description: (description || 'Galla Awards vote').slice(0, 80),
+        description: (description || 'Mella Awards vote').slice(0, 80),
         custom_fields: [],
       },
     };
@@ -270,7 +270,7 @@ async function cardCheckout({ email, amount, accountRef, description, callbackUr
     channels: ['card'],
     metadata: {
       account_ref: String(accountRef || 'GALLA').slice(0, 40),
-      description: (description || 'Galla Awards vote').slice(0, 80),
+      description: (description || 'Mella Awards vote').slice(0, 80),
       payment_method: 'card',
     },
   };

@@ -1,4 +1,4 @@
-// server.js — Galla Awards Worldwide 2026 API
+// server.js — Mella Awards 2026 API
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
@@ -78,7 +78,7 @@ function isValidKenyanPhone(p) {
 
 // ---- Health ----
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, ts: Date.now(), service: 'galla-awards-worldwide-api' });
+  res.json({ ok: true, ts: Date.now(), service: 'mella-awards-api' });
 });
 
 // ---- Public: Categories + Nominees + Live Totals ----
@@ -735,7 +735,7 @@ app.use((err, req, res, next) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`\n🏆  Galla Awards Worldwide 2026 API listening on :${PORT}`);
+  console.log(`\n🏆  Mella Awards 2026 API listening on :${PORT}`);
   console.log(`   Mode: ${process.env.NODE_ENV || 'development'}`);
   console.log(`   Admin panel: http://localhost:${PORT}/admin\n`);
 });

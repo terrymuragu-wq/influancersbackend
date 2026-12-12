@@ -1,7 +1,7 @@
 {
   "name": "creatives-award-backend",
   "version": "1.0.0",
-  "description": "Galla Awards Worldwide 2026 - Voting Backend API",
+  "description": "Mella Awards 2026 - Voting Backend API",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
